@@ -228,7 +228,15 @@ A one-shot delayed request enters through the API idempotency gate. The payload 
 **Question.** Ten million cron definitions exist, and one million of them are due at 09:00. How do we find them on time without every scheduler scanning the same database range?
 <details><summary>Answer</summary>
 
-Store future work in indexed time buckets with hash shards and lease ownership. Timer owners scan only their shard windows, create unique occurrences with conditional writes, and publish ready hints. Ready queues use active partition discovery and virtual shards so consumers do not poll empty partitions or overload the current minute.
+Split the work before it becomes due, then assign each part to a scheduler process. For example, suppose a daily invoice job should run at `09:00:12`:
+
+1. **Group by due time, then split each group.** Store `time_bucket = 09:00`, `timer_shard = hash(job_id) % 64`, and the exact due time. If this job maps to shard 17, an index lets a scheduler fetch due jobs from `(09:00, 17)` without scanning all scheduled jobs. The 64 shards must be distributed across database partitions; adding a shard column alone does not spread the load.
+2. **Assign responsibility for checking each group.** A scheduler process gets a time-limited, renewable assignment, called a lease, for a set of bucket/shard pairs. It checks only those groups. This process is the "timer owner," not the worker that executes the invoice job. If it crashes and stops renewing its lease, another scheduler takes over and checks unfinished work, including overdue buckets.
+3. **Create one run for this scheduled time.** The daily invoice schedule is a definition; today's invoice is one run. Enforce a database uniqueness constraint on `(job_id, scheduled_for)` so overlapping scans during failover cannot create two run records for the same scheduled time. This does not guarantee that an external effect, such as sending an invoice, happens only once.
+4. **Notify workers without making the notification the only record.** Commit the ready run and an outbox event together. An outbox publisher sends a queue message saying "run 123 is ready." That is the "ready hint": it helps workers find work quickly, but the database still records that the run needs execution if the message must be sent again.
+5. **Spread ready work across queues and track which have work.** Within each execution pool and priority band, hash run IDs across numbered queue partitions rather than routing all `09:00` work to one partition. These numbered groups are the "virtual shards." Consumers use a list of partitions with pending work instead of repeatedly checking every empty queue. That is "active partition discovery"; its pending-work list must be maintained and recoverable so a missed update cannot hide queued jobs.
+
+The result is many small, targeted scans and queue reads instead of every scheduler competing over one current-time range. This spreads the scheduling load; it does not make a million jobs execute instantly or replace the need for enough worker capacity.
 
 </details>
 
