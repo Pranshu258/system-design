@@ -1,454 +1,630 @@
 # Payment System Design
 
-A payment system lets merchants create payment attempts, charge or authorize a customer through external rails, move the resulting money through an auditable ledger, and notify merchants when state changes. This design covers payment intents, authorization, capture, refund, payout accounting, webhooks, and reconciliation; it deliberately excludes card-network implementation, wallet UX, foreign-exchange trading, and a full ERP.
+A payment system lets merchants create payment attempts, authorize or capture funds through external processors, record resulting money movement in an auditable ledger, settle captured funds, and notify merchants about state changes. This design covers payment intents, authorization, capture, refunds, balances, reserves, disputes, payouts, webhooks, reconciliation, and the distributed consistency problems around them. Card-network implementation, wallet UX, foreign-exchange trading, and a full ERP are outside the scope.
 
-## 1. Requirements
+## 1. Clarify the product
 
-### 1.1 Functional requirements
+### Functional requirements
 
-- Let merchants create, confirm, capture, cancel, and refund payment intents for card or bank-based payment methods.
-- Support automatic capture, manual capture, partial capture, off-session retries, and processor-required customer actions such as 3-D Secure.
-- Route operations through one or more external processors while exposing stable internal payment states and error categories.
-- Maintain merchant balances, fees, reserves, refunds, disputes, and payouts in an immutable double-entry ledger.
-- Deliver signed webhooks and query APIs so merchants can learn asynchronous state changes and replay missed events.
-- Ingest processor events, settlement files, and bank statements to reconcile every external movement with internal records.
+- Create and manage payment intents.
+- Support automatic and manual capture, partial capture, cancellation, refunds, and off-session retries.
+- Support processor-required customer authentication such as 3-D Secure.
+- Route operations through one or more external processors while exposing stable internal states.
+- Maintain merchant balances, fees, reserves, refunds, disputes, and payouts in an auditable ledger.
+- Deliver signed webhooks and APIs that expose current state and replay missed events.
+- Ingest processor events, settlement files, and bank statements to reconcile every external money movement.
 
-### 1.2 Non-functional requirements
+### Non-functional requirements
 
-- **Exactly-once financial effect.** Clients, workers, processors, and webhooks will retry, but one business operation must not charge, refund, or pay out twice.
-- **Auditable money movement.** Every accepted movement needs balanced postings, immutable history, reversals instead of edits, and enough references to explain it years later.
-- **Explicit uncertainty.** A processor timeout is not a decline; the system must represent in-doubt operations until the external outcome is discovered.
-- **Low-latency admission.** The synchronous API should validate, persist intent, and either finish the processor call or return a processing state quickly, because merchants block checkout on it.
-- **Tenant and currency isolation.** Merchant data, idempotency keys, tokens, ledger accounts, and balances must be scoped so one tenant or currency cannot leak into another.
-- **Recoverable asynchronous delivery.** Webhooks, settlement ingestion, and reconciliation can lag, but they must be replayable, deduplicated, and observable.
+- **Exactly-once financial effect:** retries must not charge, refund, or pay out twice.
+- **Auditability:** accepted movements have immutable, balanced history and stable references.
+- **Explicit uncertainty:** a timeout is not a decline and remains `PROCESSING` or `UNKNOWN`.
+- **Low-latency admission:** normal responses complete within seconds, without holding database locks over network calls.
+- **Tenant and currency isolation:** merchant records, idempotency keys, payment methods, and ledger accounts are scoped correctly.
+- **Recoverable delivery:** webhooks, settlement ingestion, and reconciliation may lag, but must be replayable and deduplicated.
 
-### 1.3 The binding constraint
+The binding constraint is that the processor is outside our database transaction. We can commit a local payment record, but we cannot atomically commit both that record and the processor's charge.
 
-The binding constraint is that the system moves real money through external processors that cannot join our database transaction and often fail ambiguously. A payment row and its local outbox can commit atomically; a call to a separately stored ledger or processor cannot join that transaction. A timeout after an authorization request might mean no one saw it, the processor approved it, or the approval committed and only the response was lost.
+## 2. Capacity estimation
 
-That constraint forces the architecture. We need scoped idempotency so client retries do not create new operations, recovery points so a retry resumes after the last completed step, stable processor operation IDs so external retries refer to the same side effect, a double-entry ledger so internal money effects are deterministic, an outbox so notifications follow committed state, and reconciliation so processor settlement becomes the final external check.
+At 100 million requests per day and a 10-times peak:
 
-## 2. Back-of-the-envelope estimation
+```text
+100M / 86,400 ~= 1,160 requests/second
+Peak traffic ~= 11,600 requests/second
+```
 
-Assume, illustratively, `100M` payment attempts per day. The average attempt rate is `100,000,000 / 86,400 = 1,157.4` attempts per second, so normal traffic is not hard for a sharded transactional service. Peak traffic matters more: if checkout traffic reaches roughly `10x` average during sales or regional evenings, the admission path sees about `11,574` attempts per second. That number pushes idempotency, payment-intent writes, and processor-adapter queues onto horizontally partitioned stores; it does not justify holding locks while waiting on external networks.
+The transactional request path must be horizontally scalable, but throughput is not the only cost. If 70% of attempts succeed and a lifecycle emits about 20 ledger postings across capture, fees, availability, refunds, disputes, settlement, and payouts, the system produces approximately `1.4B` postings per day. At 500 bytes before indexes, that is about 700 GB/day or 1.79 PB over seven years.
 
-If `70%` of attempts eventually succeed and each successful lifecycle emits about `20` ledger postings across authorization, capture, fee, pending-to-available transfer, reserve, refund, dispute, settlement, and payout bookkeeping, postings are `100M × 0.70 × 20 = 1.4B` per day. At an illustrative `500` bytes per posting before indexes, that is `700GB` of raw postings per day, or `700GB × 365 × 7 = 1.79PB` over seven years before compression and replicas. The consequence is that the ledger must be append-only, partitioned, and tiered; reporting copies should be fed by change data capture instead of scanning primaries.
+That volume implies append-only, time-partitioned ledger storage, tiering of old records, and asynchronous reporting copies rather than scans of the primary transaction store. If each successful payment emits two merchant events, webhooks average about 1,620 deliveries/second. A single unreachable merchant can create retry amplification, so delivery requires bounded queues, per-endpoint isolation, and backoff with jitter.
 
-Webhooks are smaller but burstier. If each successful payment emits two merchant-visible events on average, the system emits `70M × 2 = 140M` events per day, or `1,620` events per second on average. A single merchant outage can turn that into retry storms, so webhook delivery needs bounded queues, exponential backoff with jitter, and replay tooling rather than synchronous delivery from the payment transaction.
-
-Stored payment credentials are numerous but not latency critical. If `5M` merchants store `500M` tokens, the token vault and metadata store optimize for PCI isolation, key rotation, and read availability. They should not sit in the hot ledger transaction, and webhook payloads should never include reusable payment credentials.
-
-> **Key idea.** The attempt rate can be handled with sharding, but the ledger volume and retry amplification shape the design: append-only storage, partitioned hot accounts, asynchronous delivery, and explicit recovery from ambiguous external calls.
-
-## 3. API design
-
-**Question.** What makes a merchant retry safe when the first response disappeared after a processor may already have charged the customer?
-<details><summary>Answer</summary>
-
-The API must bind the retry to the same merchant, endpoint, normalized request body, internal operation, and processor operation ID. The retry returns the stored result or resumes from a recovery point; it must not create a fresh processor call merely because the first HTTP response was lost.
-
-</details>
+## 3. API
 
 ```http
-POST /v1/payment_intents
-Idempotency-Key: ik_merchant_generated
+POST /v1/payments
+Idempotency-Key: payment-order-123
 {
-  "amount": 4999,
+  "amount_minor": 10000,
   "currency": "USD",
-  "payment_method": "pm_123",
-  "capture_method": "manual",
-  "merchant_order_id": "order-42"
+  "payment_method_token": "pm_123",
+  "capture": "automatic"
 }
 
-POST /v1/payment_intents/{payment_intent_id}/confirm
-Idempotency-Key: ik_confirm_123
-{
-  "return_url": "https://merchant.example/return"
-}
+POST /v1/payments/{payment_id}/confirm
+Idempotency-Key: confirm-payment-123
 
-POST /v1/payment_intents/{payment_intent_id}/capture
-Idempotency-Key: ik_capture_123
+POST /v1/payments/{payment_id}/capture
+Idempotency-Key: capture-payment-123
 {
-  "amount_to_capture": 4500
+  "amount_minor": 10000
 }
 
 POST /v1/refunds
-Idempotency-Key: ik_refund_123
+Idempotency-Key: refund-payment-123
 {
-  "payment_intent_id": "pi_91",
-  "amount": 1200,
-  "reason": "requested_by_customer"
+  "payment_id": "pay_123",
+  "amount_minor": 2500
 }
 
-POST /v1/payment_intents/{payment_intent_id}/cancel
-Idempotency-Key: ik_cancel_123
-
-GET /v1/payment_intents/{payment_intent_id}
+GET /v1/payments/{payment_id}
 GET /v1/balance_transactions?cursor=bt_123&limit=100
+GET /v1/payouts/{payout_id}
+POST /v1/payouts
 POST /v1/webhook_endpoints
 ```
 
-The create and mutate endpoints accept merchant-provided idempotency keys. Enforce a unique constraint on `(merchant_id, operation_scope, idempotency_key)`, where the scope identifies the method and target resource. Store the normalized body hash as a value to compare, not as part of that unique key: otherwise a changed amount would create a second operation rather than a conflict. Concurrent inserts for the same key converge on one durable operation. A retry with the same body returns the saved response, including an initial `PROCESSING` response; the status resource exposes subsequent progress. A changed body is rejected.
+Important response states:
 
-Idempotency has a retention contract, not an unlimited guarantee. Keep unresolved operation identities and financial business references durably even when response-cache entries expire. Processor adapters must respect the provider's deduplication window: for example, Stripe API v1 permits key pruning after at least 24 hours. Beyond that window, query or reconcile an ambiguous operation rather than assuming reuse of the key is still safe.
+```json
+{
+  "id": "pay_123",
+  "status": "PROCESSING"
+}
+```
 
-The response model must admit asynchronous truth. A confirm call can return `200` with `AUTHORIZED`, `200` with `REQUIRES_ACTION`, or `202` with `PROCESSING` and a status resource. The merchant can poll `GET /payment_intents/{id}`, but the primary asynchronous mechanism is a signed webhook. Cursor pagination is used for balance transactions because offsets are unstable on an append-only stream. Cancel semantics are guarded by state: canceling before the processor request is sent is local, canceling an authorization may become a void request, and canceling after capture must become a refund. The API should expose that distinction instead of promising impossible synchronous cancellation.
+`PROCESSING` is a valid response. It means the external processor has not yet given us a definitive answer. It is not the same as `FAILED`.
+
+Idempotency is scoped to a merchant and endpoint:
+
+```text
+UNIQUE (merchant_id, operation, idempotency_key)
+```
+
+Store a hash of the request body with the key. If the key is reused with the same body, return the original operation or current result. If it is reused with different parameters, return a conflict.
+
+Idempotency records need an explicit retention policy. Keep unresolved operation identities and financial references indefinitely, while response snapshots can expire after the documented window. The processor's idempotency behavior is a separate contract: when its retention window expires, query or reconcile an ambiguous operation rather than assuming a reused external key is still safe.
 
 ## 4. Data model
 
-Start with the obvious entity: `PaymentIntent` stores the merchant, amount, currency, capture method, and current status. That works until a customer retries authentication, a merchant uses a new card after a decline, or an adapter must query a processor by operation. The intent is the merchant-facing object, not the external attempt, so we add `PaymentAttempt` with a stable `processor_operation_id`, processor reference, authentication state, and recovery point.
-
-A payment row still cannot explain where the money went. Updating `captured_amount` on the intent may prevent over-capture, but it cannot represent fees, reserves, processor receivables, pending balances, available balances, payouts, chargeback fees, or settlement adjustments. The system therefore needs ledger accounts, ledger transactions, and postings. Every ledger transaction balances debits and credits per currency; historical mistakes are reversed with linked transactions rather than edited.
-
-Each capture, refund, or void also needs a distinct `PaymentOperation`, not just the authorization attempt's identity. It holds the reserved amount, its own processor key, outcome, and ledger-posting status. Multiple partial captures are allowed only when the processor explicitly supports them; a partial capture can otherwise release the remaining authorization. Authorization itself records a hold, not captured revenue or merchant-available funds.
-
-Idempotency also deserves its own durable record. A cache would lose the exact boundary we need during a retry storm or failover. The `IdempotencyRecord` stores the request scope, body hash, response snapshot when available, status, locked operation ID, and recovery point. Airbnb's published payment idempotency work is a useful production analogue: they store recovery points so a repeated call continues the distributed workflow instead of replaying side effects.
-
-Finally, asynchronous integrations require first-class records. `OutboxEvent` is created in the same local transaction as the state change it describes. `WebhookDelivery` tracks endpoint-specific delivery attempts. `ReconciliationFile` and `ReconciliationRow` store immutable processor settlement inputs and matching results so operations teams can resolve aged discrepancies without changing history.
-
 ```text
-PaymentIntent
-- payment_intent_id, merchant_id, amount_minor, currency
-- capture_method: AUTOMATIC | MANUAL
-- status: REQUIRES_PAYMENT_METHOD | REQUIRES_CONFIRMATION | REQUIRES_ACTION | PROCESSING | AUTHORIZED | PARTIALLY_CAPTURED | SUCCEEDED | CANCELED | FAILED
-- payment_method_token, authorized_amount_minor, captured_amount_minor, refunded_amount_minor
-- capture_reserved_minor, refund_reserved_minor
-- version, created_at, updated_at
+Payment
+- payment_id
+- merchant_id, amount_minor, currency, status
+- authorized_amount_minor, captured_amount_minor, refunded_amount_minor
+- processor_name, processor_reference
+- version
 
 PaymentAttempt
-- attempt_id, payment_intent_id, merchant_id, processor
-- processor_operation_id, processor_reference, status
-- authentication_state, requested_amount_minor, currency
-- recovery_point, last_processor_request_hash, failure_code
-- created_at, updated_at
+- attempt_id, payment_id, merchant_id
+- processor, processor_reference, processor_operation_id
+- requested_amount_minor, status, authentication_state
+- recovery_point, request_hash, failure_code
 
 PaymentOperation
-- operation_id, attempt_id, payment_intent_id, merchant_id
-- type: CAPTURE | REFUND | VOID, amount_minor, currency
-- processor_operation_id, status, recovery_point, ledger_status
+- operation_id
+- payment_id, merchant_id
+- type: AUTHORIZE | CAPTURE | REFUND | CANCEL | DISPUTE | PAYOUT
+- amount_minor, idempotency_key, processor_operation_id
+- status: PENDING | SUCCEEDED | FAILED | UNKNOWN
+- ledger_status
 
 IdempotencyRecord
-- merchant_id, operation_scope, idempotency_key (unique together)
-- normalized_body_hash
-- operation_type, operation_id, status, recovery_point
-- response_code, response_body, expires_at, created_at, updated_at
+- merchant_id, operation, idempotency_key
+- request_hash, operation_id, response
+- recovery_point, expires_at
 
-LedgerAccount
-- account_id, legal_entity_id, owner_type, owner_id
-- account_type: PROCESSOR_RECEIVABLE | MERCHANT_PENDING | MERCHANT_AVAILABLE | PLATFORM_FEE_REVENUE | RESERVE | PAYOUT_PAYABLE | BANK_CASH
-- currency, partition_key, status
-
-LedgerTransaction
-- ledger_transaction_id, business_reference_type, business_reference_id
-- effective_at, created_at, reversal_of, idempotency_key
+LedgerEntry
+- entry_id, payment_operation_id, reference
 
 LedgerPosting
-- ledger_transaction_id, account_id, direction: DEBIT | CREDIT
-- amount_minor, currency, account_sequence
+- posting_id, entry_id, account_name
+- direction: DEBIT | CREDIT
+- amount_minor, currency
 
 OutboxEvent
-- event_id, aggregate_type, aggregate_id, aggregate_version
-- event_type, payload, created_at, published_at
-
-WebhookDelivery
-- delivery_id, event_id, endpoint_id, attempt_count
-- next_attempt_at, state, last_response_code
+- event_id
+- aggregate_id
+- event_type
+- payload
+- published_at
 
 ReconciliationFile
-- file_id, processor, settlement_date, sequence, checksum, object_uri, status
+- file_id, processor, settlement_date, sequence, checksum
+- object_uri, status
 
 ReconciliationRow
-- row_id, file_id, processor_reference, amount_minor, currency
-- row_type, matched_reference, match_status, resolution_state
+- row_id, file_id, processor_reference
+- amount_minor, currency, matched_reference, match_status
 ```
 
-Payment workflow state lives in a strongly consistent transactional store; route an intent, its operations, idempotency records, and outbox to the same home shard. Ledger transactions and postings live in a separate ledger service. Every journal must atomically commit all affected postings, deduplication references, and balance snapshots, not merely serialize one account at a time. Co-locate the balancing group, including partitioned clearing accounts, or use a store supporting serializable cross-partition transactions. Raw processor payloads and settlement files live in encrypted, restricted object storage; they are referenced from transactional rows but not duplicated into merchant-facing tables. Analytical reporting receives CDC copies because unbounded queries must not compete with payment admission.
+The `Payment` table is the workflow view. Ledger entries are the accounting view:
 
-> **Key idea.** The payment intent answers "what is the checkout doing?" while the ledger answers "where did the money move?" Keeping those models separate avoids rewriting history when workflow state changes.
+- `Payment.status` answers: *What is happening to this checkout?*
+- Ledger postings answer: *Which accounts gained or lost value?*
 
-## 5. High-level design
+## 5. High-level architecture
 
-The simplest design is a payment service that writes a payment row, calls a processor, updates status, and returns the result. For a small prototype with one processor and no retries, it is attractive because the merchant sees a single synchronous answer.
+Start with a modular monolith and one transactional database. Do not introduce a service per box unless a measured bottleneck requires it.
 
 ```mermaid
 flowchart LR
-    M["Merchant"] --> API["Payment API"]
-    API --> DB[("Payment database")]
-    API --> P["External processor"]
-    API --> M
+    C["Merchant"] --> API["Payment API"]
+    API --> PS["Payment Service"]
+    PS --> DB[("Payment DB")]
+    PS --> PA["Processor Adapter"]
+    PA --> P["External Processor"]
+    P --> WI["Webhook Ingest"]
+    WI --> PS
+    DB --> OB["Outbox Publisher"]
+    OB --> Q["Event Queue"]
+    Q --> WH["Webhook Worker"]
+    WH --> C
+    P --> SF["Settlement Files"]
+    SF --> RC["Reconciliation Job"]
+    RC --> DB
 ```
 
-It breaks in concrete ways. If the processor approves but the API times out, a client retry can create a second charge. If the database update succeeds but the webhook publish fails, merchants miss state changes. If balances are mutable columns, a refund race can overdraw captured funds or hide fee and reserve movements. If settlement files disagree with processor callbacks, there is no independent financial truth. If a platform-wide receivable account receives every posting, it becomes a hot row at peak.
+The database contains payments, operations, idempotency records, ledger postings, reconciliation records, and outbox events. Payment workflow and ledger writes are atomic while they share this database. At sufficient scale, workflow state and ledger state may move to separate services; that boundary is discussed later because it removes the convenience of a single local transaction.
 
-### Fix 1: Scoped idempotency with recovery points
+## 6. Core flow
 
-The API gateway and payment service first acquire or create an `IdempotencyRecord`. The record stores the normalized body hash, operation ID, recovery point, and final response. A retry either returns the saved result or resumes the same operation. This follows the same lesson Stripe emphasizes in its idempotency guidance: network failures are ambiguous, so the server must make retries predictable rather than relying on clients to infer what happened.
+### Payment authorization
 
-The intent state machine also permits only one unresolved authorization attempt at a time. Idempotency keys alone do not stop a client from submitting a new key after a timeout; that request must still resume or inspect the existing attempt, not authorize a second payment.
-
-### Fix 2: Stable attempts and processor operation IDs
-
-Before any network I/O, the service creates a `PaymentAttempt` with a stable `processor_operation_id`. Processor adapters pass that ID as the processor's idempotency key when supported. When a call times out, the attempt moves to `PROCESSING` or `UNKNOWN`, and recovery workers query the processor by reference or retry the same operation ID according to that adapter's safety rules. The system does not fail over an in-doubt authorization to a second processor unless it first proves the original operation did not take effect.
-
-### Fix 3: Ledger service as the source of economic truth
-
-Payment state transitions are not sufficient for money. The ledger service accepts balanced journal entries with unique business references such as `(merchant_id, capture, capture_operation_id)` or `(merchant_id, refund, refund_operation_id)`. A retry returns the existing journal only if its payload matches; reuse with different postings is an error. The service rejects unbalanced entries, currency mismatches within a balancing group, and postings that violate guarded balance constraints. Square's Books and Stripe's Ledger both point to the same production lesson: a shared, immutable double-entry primitive lets many products use one auditable money model rather than inventing product-specific settlement tables.
-
-### Fix 4: Transactional outbox for merchant events
-
-Payment and ledger state changes insert outbox events in the same local transaction as the aggregate update. Publishers read the outbox, write to an event stream, and delivery workers create endpoint-specific webhook attempts. The webhook system is at-least-once by design. Merchants deduplicate by event ID and fetch current object state when ordering matters.
-
-### Fix 5: Reconciliation and hot-account partitioning
-
-Processor webhooks are useful but not final enough. Settlement files and bank statements are ingested as immutable inputs, parsed idempotently, and matched against attempts and ledger references. Discrepancies become owned work items. At the same time, ledger accounts that aggregate platform money are partitioned by currency, processor, cohort, or time bucket. Modern Treasury and Uber's Gulfstream both describe hot financial accounts as a real scaling limit; the design must shard the accounts that receive every capture, fee, or payout movement.
-
-### Putting it together
-
-```mermaid
-flowchart LR
-    M["Merchant"] --> G["API gateway"]
-    G --> I["Idempotency gate"]
-    I --> PS["Payment service"]
-    PS --> PDB[("Payment DB")]
-    PS --> R["Risk and authentication"]
-    PS --> A["Processor adapter"]
-    A --> XP["External processor"]
-    PS --> L["Ledger service"]
-    L --> LDB[("Ledger DB")]
-    PS --> O[("Transactional outbox")]
-    O --> ES["Event stream"]
-    ES --> W["Webhook delivery"]
-    W --> M
-    XP --> WH["Processor webhook ingest"]
-    WH --> PS
-    XP --> SF["Settlement files"]
-    SF --> RC["Reconciliation"]
-    RC --> L
-```
-
-A confirm request enters through the idempotency gate. The payment service creates or resumes a `PaymentAttempt`, runs risk and authentication checks, and calls the selected processor with the stable operation ID. A definitive capture outcome commits locally with a `ledger_pending` recovery point and an outbox command to post that capture. A worker retries the ledger command under the same business reference; after the ledger confirms its atomic journal, another local transaction records the journal ID, advances merchant-visible completion, and emits the merchant event. A crash between those commits resumes by querying or replaying that same journal, not by charging again. If the processor outcome is unknown, the operation stays `PROCESSING`. Processor webhooks and settlement files drive these same guarded transitions. This is recoverable orchestration across two internal databases, not a fictitious cross-service local transaction.
-
-> **Key idea.** Each component traces back to a specific failure of the naive design.
-
-## 6. Deep dives
-
-### 6.1 Idempotency, unknown outcomes, and recovery points
-
-**Question.** The processor authorization request times out after five seconds. The merchant retries immediately with the same idempotency key. What state is the payment in, and what should the retry do?
-<details><summary>Answer</summary>
-
-The payment is in an in-doubt state such as `PROCESSING`, tied to the original attempt and processor operation ID. The retry must not create a new authorization; it should return the saved in-doubt response or resume recovery by querying or retrying the same processor operation according to adapter rules.
-
-</details>
-
-The naive approach treats timeout as failure. It writes `FAILED`, returns an error, and lets the merchant retry from scratch. That is exactly how duplicate charges happen. The timeout tells us only that our process stopped waiting; it says nothing about whether the processor received, authorized, committed, and later tried to respond. A second call with a new processor operation ID is a new money-moving request.
-
-The robust flow starts before network I/O. The service creates an idempotency record and payment attempt in one local transaction. The attempt contains a stable processor operation ID, chosen route, request hash, and recovery point such as `attempt_created`. Only then does the adapter call the processor. If the processor supports idempotency keys, the adapter sends the operation ID. On approval, it durably records `processor_authorized`; authorization alone does not post capture revenue. A crash after that commit resumes from it. A crash after remote approval but before the local commit instead leaves `attempt_created` or `PROCESSING`, so recovery must query the provider or safely retry the same operation within its deduplication window. A recovery point cannot reveal a remote success that was never recorded locally.
+1. The merchant calls `POST /payments/confirm` with an idempotency key.
+2. The payment service checks or inserts the idempotency record.
+3. In one database transaction, it creates a `PaymentOperation` with a stable `processor_operation_id` and stores an outbox event if the payment state changes.
+4. The service calls the processor with that operation ID as the processor idempotency key.
+5. The processor returns a definitive result or times out.
+6. The service stores `SUCCEEDED`, `FAILED`, or `UNKNOWN`.
+7. A merchant-visible event is published from the outbox.
 
 ```mermaid
 sequenceDiagram
-    participant C as Merchant client
-    participant I as Idempotency gate
-    participant S as Payment service
-    participant P as Processor
-    participant L as Ledger
-    C->>I: Confirm with key K
-    I->>S: Create record and attempt
-    S->>P: Authorize with operation ID A
-    P--xS: Approval response lost
-    S->>I: Store PROCESSING at recovery point
-    C->>I: Retry key K
-    I->>S: Resume attempt A
-    S->>P: Query or retry operation A
-    P-->>S: Approved
-    S->>S: Persist authorization outcome for A
-    Note over S,L: Capture is a separate durable operation and ledger journal
-    S-->>C: Return AUTHORIZED
-```
-
-Airbnb's payment idempotency framework maps directly onto this problem. Their lesson is that a distributed payment call is not one function; it is a workflow with recovery points. A retry after `risk_checked` should not repeat a non-idempotent risk hold if that matters; a retry after `processor_authorized` should not call authorize again; a retry after `ledger_posted` should only return the stored response and publish any missing outbox event.
-
-Stripe's API v1 idempotency design also matters because it frames idempotency as an API contract rather than a best-effort cache. Within its retention window it replays the first executed result and rejects changed parameters. Our API documents its replay and retention rules similarly; they must not be assumed identical across providers or API versions.
-
-There are edge cases. Some processors do not provide a strong idempotency primitive or query-by-operation endpoint. In that case the adapter must mark the attempt as more dangerous: serialize operations per payment method or intent, wait for webhook or settlement evidence before retrying, and potentially require manual resolution after a threshold. Another edge is failover. Routing an in-doubt authorization from Processor A to Processor B improves apparent availability but can double-charge. Safe failover is easiest before the first external request, after a definitive decline, or after a void/refund workflow has neutralized the original approval.
-
-The state machine should distinguish `FAILED` from `PROCESSING`. A decline, invalid card, or expired authorization can be terminal. A timeout, worker crash, or missing webhook is uncertainty. Merchant-facing APIs can still be friendly: return `202`, an explanatory status, and webhooks when the outcome becomes known. Internally, the important invariant is that every retry references the same operation until the system proves the old operation is impossible or resolved.
-
-Signals worth watching: age and count of `PROCESSING` attempts, retries per idempotency key, duplicate-key conflicts, adapter timeout rate, recovery-point distribution, and operations manually resolved after missing processor evidence.
-
-> **Strong-answer criteria.** A senior answer must say that a timeout is an unknown outcome, not a failure, and must tie retries to durable idempotency records, stable external operation IDs, recovery points, and reconciliation.
-
-| Level | Approach | Why |
-|---|---|---|
-| Bad | Treat timeout as failed and let the client retry normally. | It can create a second external authorization after the first one actually succeeded. |
-| Good | Store idempotency keys and replay the same API response. | It protects client retries but may still be incomplete if the workflow crashes between external approval and ledger finalization. |
-| Great | Store recovery points, stable processor operation IDs, guarded state transitions, and reconciliation paths. | It makes each retry resume the original money-moving workflow and exposes uncertainty until external truth is known. |
-
-### 6.2 Double-entry ledger, hot accounts, and balance derivation
-
-**Question.** Why not keep `available_balance` as a column on the merchant row and update it whenever a payment captures or refunds?
-<details><summary>Answer</summary>
-
-A mutable balance column cannot explain history, prove that debits equal credits, represent pending versus available funds, or survive concurrent refunds and payouts safely. Use an immutable double-entry ledger with guarded balance snapshots derived from postings.
-
-</details>
-
-A mutable balance feels simple because many product questions ask for one number: how much can the merchant withdraw? The trouble is that payment money has several simultaneous interpretations. A `$100.00` capture may create a processor receivable, a `$97.00` merchant pending balance, and a `$3.00` platform fee. Settlement later turns the receivable into bank cash. A risk delay moves pending to available. A payout moves available to payout payable, then to cash leaving the platform bank account. A refund reverses part of the merchant's economics but may not settle externally on the same day. One balance column cannot preserve those facts.
-
-The ledger records journal entries with postings. For a `$100.00` capture and `$3.00` fee, using fixed-point minor units, the transaction is balanced in USD: debit `ProcessorReceivable` `10000`, credit `MerchantPending` `9700`, and credit `PlatformFeeRevenue` `300`. When settlement arrives, debit `PlatformBankCash` and credit `ProcessorReceivable`. When funds become available, debit `MerchantPending` and credit `MerchantAvailable`. A payout first debits `MerchantAvailable` and credits `PayoutPayable`; the bank transfer later debits `PayoutPayable` and credits `PlatformBankCash`.
-
-```mermaid
-flowchart TD
-    C["Capture approved"] --> T1["Debit processor receivable"]
-    C --> T2["Credit merchant pending"]
-    C --> T3["Credit platform fee revenue"]
-    S["Settlement file"] --> T4["Debit bank cash"]
-    S --> T5["Credit processor receivable"]
-    A["Availability delay elapsed"] --> T6["Debit merchant pending"]
-    A --> T7["Credit merchant available"]
-    P["Payout created"] --> T8["Debit merchant available"]
-    P --> T9["Credit payout payable"]
-```
-
-Ledger writes must be atomic and serializable across every account affected by a journal. Each transaction has a unique business reference, such as `(merchant_id, capture, capture_operation_id)`, so a recovery worker can safely resubmit that journal, while a second valid partial capture has its own identity. The ledger rejects any transaction where signed postings do not sum to zero per currency. FX is not hidden inside rounding; it uses explicit bridge accounts and rates so the books remain explainable.
-
-Balances are derived from postings, but deriving by scanning billions of rows is too slow for checkout and payout decisions. The practical design maintains transactional balance snapshots or account sequences alongside immutable postings. A write appends postings and updates snapshots in the same serializable transaction. Reads of merchant available balance can use the snapshot, while reconciliation jobs continuously recompute from postings and compare. If a snapshot drifts, postings win.
-
-The hard scaling problem is hot accounts. Merchant accounts partition naturally because each merchant's available balance changes with that merchant's traffic. Platform accounts do not. `ProcessorReceivable:USD` or `PlatformBankCash:USD` might receive every capture in a region. Modern Treasury's ledgers work calls this out as a first-class high-throughput problem, and Uber's Gulfstream describes the same pressure on hot financial accounts. The fix is not to weaken consistency on one row; it is to choose account partitions that preserve accounting meaning while spreading writes: by processor, currency, legal entity, merchant cohort, or time bucket. Roll-up accounts and control reports can aggregate partitions asynchronously.
-
-There is also a concurrency boundary. Before an external refund, atomically insert its operation and reserve refundable capacity with `WHERE refunded_amount + refund_reserved_minor + :amount <= captured_amount`, incrementing the reservation in that same transaction. Concurrent refunds then cannot both spend the unrefunded amount. Convert the reservation to a completed refund on definitive success; release it only on definitive failure, never on timeout. Capture operations use the equivalent guard against the remaining authorization. Ledger balance guards alone cannot prevent duplicate external refunds that have already been sent. For payouts, moving funds from `MerchantAvailable` to `PayoutPayable` reserves money before the bank request, which also needs a stable operation identity and unknown-outcome recovery.
-
-Stripe's Ledger article emphasizes completeness and timeliness checks, not just double-entry arithmetic. That matters because a balanced ledger can still be wrong if a producer never posted the capture or posted it late. The ledger therefore exposes control queries: aged nonzero clearing accounts, missing expected transitions by reference ID, and settlement rows unmatched to ledger transactions. Square's Books reinforces the organizational pattern: make the ledger a shared primitive with product-neutral semantics, so refunds, disputes, subscriptions, and payouts all use the same correctness machinery.
-
-Signals worth watching: ledger write latency by hot account partition, duplicate business-reference rate, rejected imbalance attempts, balance-snapshot drift, aged clearing balances, and payout reservations blocked by insufficient available funds.
-
-> **Strong-answer criteria.** A senior answer must separate workflow state from economic truth, use immutable balanced postings, explain balance snapshots as derived optimizations, and address hot accounts without giving up serializable money movement.
-
-| Level | Approach | Why |
-|---|---|---|
-| Bad | Update merchant balance columns directly. | It loses audit history, hides fund-flow stages, and races under refunds and payouts. |
-| Good | Add append-only transactions and compute balances from them. | It improves auditability but can be too slow and can still bottleneck on shared accounts. |
-| Great | Use double-entry postings, unique business references, transactional snapshots, partitioned hot accounts, and clearing-account reconciliation. | It preserves correctness while scaling reads and writes. |
-
-### 6.3 Reconciliation, webhooks, and the outbox boundary
-
-**Question.** The database commit for a successful capture succeeds, but publishing the merchant webhook fails. Separately, the processor's settlement file later shows a fee that differs from the callback. Which system is authoritative?
-<details><summary>Answer</summary>
-
-Committed internal state and ledger entries are authoritative for the merchant-facing workflow, and the transactional outbox guarantees eventual notification. Processor settlement files are authoritative evidence for external clearing and fees, so reconciliation posts adjustments or quarantines mismatches without rewriting history.
-
-</details>
-
-The naive design publishes webhooks inline after the payment update. That loses events whenever the process crashes between commit and publish. It also tempts the system to treat webhooks as the source of truth: if the merchant got the callback, the payment must be done. In a payment system, notifications are downstream of committed state. They are important, but they are not the transaction boundary.
-
-The outbox pattern draws the local boundary. An authorization update and its event commit together; a captured-payment completion records an already-confirmed ledger journal ID, the payment update, and `OutboxEvent` in one payment-database transaction. That reference is not a cross-database ledger write. The earlier ledger-command outbox closes the separate gap described in section 5. A publisher later sends committed rows to an event stream. Delivery workers create one `WebhookDelivery` per subscribed endpoint, sign the raw payload with the endpoint secret, and POST it. Any documented `2xx` acknowledges that delivery. Timeouts and non-`2xx` responses retry with exponential backoff and jitter. Delivery is at-least-once, so merchants deduplicate by event ID and fetch current state if they need ordering.
-
-```mermaid
-sequenceDiagram
-    participant S as Payment service
+    participant M as Merchant
+    participant S as Payment Service
     participant DB as Payment DB
-    participant O as Outbox publisher
-    participant W as Webhook worker
-    participant M as Merchant endpoint
-    S->>DB: Commit state, ledger reference, outbox event
-    O->>DB: Read unpublished event
-    O->>W: Enqueue endpoint delivery
-    W->>M: POST signed event
-    M--xW: Timeout
-    W->>W: Backoff with jitter
-    W->>M: Retry same event ID
-    M-->>W: 200 OK
+    participant P as Processor
+    M->>S: Confirm payment with idempotency key
+    S->>DB: Create operation and stable processor ID
+    S->>P: Authorize using processor ID
+    P-->>S: Result or timeout
+    alt Definitive result
+        S->>DB: Store result and outbox event
+        S-->>M: AUTHORIZED or FAILED
+    else Timeout
+        S->>DB: Store PROCESSING
+        S-->>M: 202 PROCESSING
+        Note over S,P: Query or wait for processor webhook
+    end
 ```
 
-Out-of-order delivery is normal. A refund event can arrive before the capture event at a slow endpoint if retries differ. The payload should include object ID, event ID, creation time, aggregate version, and a compact snapshot, but merchants should treat `GET /payment_intents/{id}` as the current view. The system can offer event replay and secret rotation with overlap windows. It must not include raw card data or reusable client secrets in events.
+For automatic capture, authorization and capture may be exposed as one merchant API call while remaining two distinct processor operations internally. Separating them keeps retries and partial capture understandable.
 
-Reconciliation is the second half of the same story. Processor callbacks are operationally useful, but settlement files are the external accounting evidence for what cleared, which fees applied, and what cash should arrive. The reconciliation pipeline stores the original file in write-once object storage, verifies signature or checksum and sequence, parses rows idempotently into staging, and matches each row by processor reference, amount, currency, and date window. Matched rows post settlement ledger transactions such as `ProcessorReceivable` to `BankCash`. Fee differences become explicit fee-adjustment postings. Unmatched or mismatched rows are quarantined with owner, age, amount, and resolution state.
+### Retry after a timeout
 
-This is where Stripe Ledger's completeness and clearing checks become concrete. It is not enough that every posted journal balances. The system must ask whether every approved capture produced the expected settlement row, whether processor receivables clear within the expected number of days, whether settlement totals equal control-account movements, and whether bank deposits equal processor net settlement after fees and reserves. A balanced but uncleared receivable is a real discrepancy.
+Suppose the processor authorizes the payment, but the response is lost.
 
-Shopify's resilience guidance also fits here: queues, low timeouts, realistic load tests, and backpressure matter because webhook and reconciliation pipelines see burst behavior. A large merchant outage can produce millions of retries. A delayed processor file can cause a next-day reconciliation surge. Bounded queues and explicit lag metrics prevent asynchronous systems from silently becoming correctness gaps.
+The local operation is `UNKNOWN`. A retry must:
 
-There are alternatives. Some systems make merchants poll only, avoiding webhook delivery complexity. That can work for internal clients but is poor for broad merchant integrations because it shifts retry storms to read APIs and delays fulfillment. Some systems treat processor webhooks as authoritative and skip settlement reconciliation. That is acceptable only for toy flows; real processors send adjustments, fees, reserves, disputes, and corrections through settlement reports that callbacks do not fully capture.
+1. Resolve to the same `PaymentOperation`.
+2. Reuse the same `processor_operation_id`.
+3. Query the processor or retry the original operation according to its API contract.
+4. Never create a new processor operation for the same idempotency key.
 
-Signals worth watching: outbox age, event-stream lag, webhook delivery backlog by merchant, duplicate event acknowledgments, settlement file lateness, unmatched row count and value, aged processor receivables, and bank cash differences.
+This is the central payment-system invariant:
 
-> **Strong-answer criteria.** A senior answer must define the local transaction boundary, use an outbox for at-least-once notifications, make webhooks idempotent, and treat settlement reconciliation as a core correctness path rather than an operations afterthought.
+> A timeout means the result is unknown, not that the operation failed.
 
-| Level | Approach | Why |
-|---|---|---|
-| Bad | Publish webhooks inline and trust callbacks for accounting. | Crashes lose notifications, duplicate deliveries confuse merchants, and settlement differences are invisible. |
-| Good | Use an outbox and retry webhook delivery. | It fixes notification loss but may still miss external clearing and fee discrepancies. |
-| Great | Combine outbox delivery with immutable settlement ingestion, idempotent matching, ledger adjustments, and aged discrepancy ownership. | It makes asynchronous notification and external financial truth recoverable. |
+Processor webhooks provide a second recovery path. They are validated, deduplicated by provider event ID, and matched to the stable processor reference.
 
-## 7. Variants
+## 7. What the ledger is
 
-**10x scale.** At `1B` attempts per day, average admission becomes `11,574` attempts per second and a `10x` peak is roughly `115,740` attempts per second. The core design stays the same, but partitions become mandatory everywhere: idempotency by merchant hash, payment state by home shard, ledger accounts split by legal entity/currency/processor/cohort, outbox streams by aggregate ID, and reconciliation workers by processor file and row ranges. The design should also separate synchronous authorization capacity from slower reporting and webhook backlogs with strict queue limits.
+The term **ledger** means a specialized, append-only accounting log that records money movement. It is not the same as the payment state table and it is not merely another balance column.
 
-**Multi-region active-active.** The safe default is merchant or payment home-region ownership. Stateless APIs can run globally, but writes for one payment and its ledger boundary route to the home region. True active-active writes to the same payment make idempotency, capture limits, and account ordering much harder. If regulatory or latency requirements demand regional ledgers, use independent legal-entity ledgers and explicit intercompany settlement rather than a single global balance row.
+A ledger has three basic concepts:
 
-**New payment method with delayed finality.** Bank debit or buy-now-pay-later rails may authorize quickly but settle or fail days later. The `PaymentIntent` state machine gains rail-specific pending and return states, but the pattern remains: explicit uncertainty, ledger entries for pending receivables and reserves, webhooks for state changes, and reconciliation against rail settlement files. Merchant availability policies may delay funds until return windows expire.
+- **Account:** a bucket whose value can increase or decrease, such as merchant balance or processor receivable.
+- **Posting:** one debit or credit to one account.
+- **Ledger entry:** one complete business transaction containing multiple postings.
 
-**High-risk merchant or reserve requirement.** The ledger absorbs this without changing processor adapters. Capture credits `MerchantPending`, availability rules move only part to `MerchantAvailable`, and the rest moves to `Reserve`. Disputes debit reserve first according to policy. The API exposes balance components so the merchant understands why captured revenue is not fully payable.
+Every ledger entry has a rule:
 
-## 8. The transferable pattern
+```text
+For a given currency, total debits = total credits.
+```
 
-The reusable shape is a local system coordinating with an external side-effecting system that cannot participate in the local transaction. The answer is not magical exactly-once delivery; it is durable intent, idempotent operation identity, explicit in-doubt states, recovery points, immutable effects, and reconciliation against an independent source of truth. The same pattern appears in ticket purchase flows, inventory reservations, email delivery, and bank transfers. A design like [Ticketmaster](./ticketmaster-system-design.md) has a related reservation problem: a timeout cannot simply release or double-sell a scarce seat without checking the durable reservation state.
+Amounts are stored as integer minor units, such as cents, not floating-point values.
 
-The second transferable pattern is separating workflow from accounting. Product state answers what the user is trying to do; ledger state answers what value moved. Systems that keep those in one mutable row become brittle when refunds, reversals, fees, payouts, or audits arrive. Append-only facts plus derived projections are a broader pattern used in finance, fulfillment, and event-driven systems whenever history matters more than overwriting the latest value.
+### Example: a $100 capture with a $3 fee
 
-## Review
+When a processor confirms that it captured $100:
 
-The design starts from the fact that payment processors are outside our transaction boundary and can time out after moving money. That makes retry safety the central problem: scoped idempotency records, stable processor operation IDs, and recovery points prevent duplicate charges while preserving explicit `PROCESSING` states. Payment workflow tables model customer and merchant state, while an immutable double-entry ledger models economic truth with balanced postings, unique business references, derived balances, and hot-account partitioning. Transactional outbox delivery makes merchant notifications recoverable, and reconciliation against settlement files and bank statements closes the gap between internal state and external clearing. The system accepts that exactly-once messaging is unrealistic and instead builds exactly-once financial effect from idempotency, guarded transitions, ledger invariants, and reconciliation.
+```text
+Ledger entry: CAPTURE pay_123
 
-### Check your understanding
+Debit   ProcessorReceivable        $100
+Credit  MerchantPendingBalance      $97
+Credit  PlatformFeeRevenue            $3
+```
 
-1. Why is a processor timeout different from a decline?
-   <details><summary>Answer</summary>
+This says:
 
-   A decline is a definitive external outcome. A timeout only means the local service stopped waiting; the processor may still have approved and committed the operation. The system must keep an in-doubt state and resolve it with the same operation ID.
+- The processor owes us $100.
+- $97 belongs to the merchant but is not yet available to withdraw.
+- $3 is platform revenue.
 
-   </details>
+The postings balance because $100 of debits equals $100 of credits.
 
-2. Why store a body hash but exclude it from the idempotency uniqueness key?
-   <details><summary>Answer</summary>
+Later, when the processor settles the captured payment:
 
-   Uniqueness is by merchant, operation scope, and key. The saved hash detects changed parameters. Including the hash in uniqueness would let the same key with a different amount create another operation instead of being rejected.
+```text
+Debit   PlatformBankCash            $100
+Credit  ProcessorReceivable         $100
+```
 
-   </details>
+When merchant funds become available:
 
-3. Why is the ledger separate from `PaymentIntent` status?
-   <details><summary>Answer</summary>
+```text
+Debit   MerchantPendingBalance       $97
+Credit  MerchantAvailableBalance     $97
+```
 
-   Payment status describes workflow, while the ledger records economic movements such as receivables, fees, reserves, available balance, payouts, and reversals. Combining them loses auditability and makes later adjustments rewrite history.
+For a $25 refund from available funds:
 
-   </details>
+```text
+Debit   MerchantAvailableBalance     $25
+Credit  ProcessorReceivable          $25
+```
 
-4. What problem does the transactional outbox solve?
-   <details><summary>Answer</summary>
+In a complete product, fee reversal and processor refund fees may require additional postings. Those policy details are made explicit in separate ledger entry templates.
 
-   It ensures a committed state change has a durable event to publish even if the process crashes before sending a webhook or event-stream message. Delivery can then be retried at least once.
+### Why the ledger is useful
 
-   </details>
+A single `balance` column can answer the current value, but it cannot explain:
 
-5. Why are settlement files needed if processor webhooks already arrive?
-   <details><summary>Answer</summary>
+- How that value was formed
+- Which funds are pending, available, or reserved
+- Which processor receivable created it
+- How a refund or adjustment changed it
+- Whether two concurrent updates lost money
 
-   Webhooks report operational state, but settlement files and bank statements show what actually cleared, which fees and reserves applied, and what cash moved. Reconciliation catches missing, mismatched, or adjusted external movements.
+Ledger history is append-only. A mistake is corrected with a reversing entry, not by changing an old posting.
 
-   </details>
+### Deriving balances
 
-## Sources and further reading
+An account balance is the sum of its postings. Scanning all historical postings on every request is too slow, so the system maintains a balance snapshot:
 
-| Source | Article | Why it matters |
-|---|---|---|
-| Stripe | [Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency) | Explains ambiguous network failures, idempotency keys, replayed results, and backoff for safe payment retries. |
-| Stripe | [Idempotent requests](https://docs.stripe.com/api/idempotent_requests) | Specifies parameter matching, API-version differences, and the retention boundary for safe retries. |
-| Stripe | [Place a hold on a payment method](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method) | Distinguishes authorization from capture and documents expiry and partial-capture limits. |
-| Airbnb | [Avoiding double payments in a distributed payments system](https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb) | Shows a recovery-point idempotency framework for exactly-once effects across payment microservices. |
-| Stripe | [Ledger: Stripe's system for tracking and validating money movement](https://stripe.com/blog/ledger-stripe-system-for-tracking-and-validating-money-movement) | Describes immutable fund-flow modeling, clearing/timeliness/completeness checks, and data-quality tooling at payment scale. |
-| Square | [Books, an immutable double-entry accounting database service](https://developer.squareup.com/blog/books-an-immutable-double-entry-accounting-database-service/) | Details why Square built a shared double-entry ledger database for settlements, payouts, consistency, and auditability. |
-| Modern Treasury | [Behind the Scenes: How We Built Ledgers for High Throughput](https://www.moderntreasury.com/journal/behind-the-scenes-how-we-built-ledgers-for-high-throughput) | Covers hot-account bottlenecks, balance caching, and making double-entry ledger writes fast enough for critical paths. |
-| Uber | [Building High Throughput Payment Account Processing](https://www.uber.com/us/en/blog/high-throughput-processing/) | Explains how Uber handles bursty hot financial accounts while preserving strict consistency in Gulfstream. |
-| Shopify | [10 Tips for Building Resilient Payment Systems](https://shopify.engineering/building-resilient-payment-systems) | Practical payment resilience advice on low timeouts, queues, retries, observability, and realistic load testing. |
-| Stripe | [Online migrations at scale](https://stripe.com/blog/online-migrations) | Gives a dual-write/backfill/read-switch pattern for evolving payment schemas without downtime or data divergence. |
-| Airbnb | [Rebuilding Payment Orchestration at Airbnb](https://medium.com/airbnb-engineering/rebuilding-payment-orchestration-at-airbnb-341d194a781b) | Shows how Airbnb decoupled reusable payment orchestration from product-specific booking flows during SOA migration. |
+```text
+AccountBalance
+- account_name
+- balance_minor
+- last_posting_id
+```
+
+Postings and the snapshot update in the same database transaction. Periodic jobs can recompute the balance from ledger history and compare it with the snapshot. If they differ, the postings are the source of truth.
+
+### Idempotent ledger writes
+
+Give every expected ledger entry a unique business reference, for example:
+
+```text
+capture:{payment_operation_id}
+refund:{payment_operation_id}
+```
+
+If a worker retries a ledger write, that reference returns the existing entry instead of posting money twice. If the same reference is used with different postings, the request is rejected as a conflict.
+
+## 8. State machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED
+    CREATED --> PROCESSING: confirm
+    PROCESSING --> REQUIRES_ACTION: processor requires authentication
+    REQUIRES_ACTION --> PROCESSING: customer completes action
+    PROCESSING --> AUTHORIZED: authorization succeeds
+    PROCESSING --> FAILED: definitive failure
+    AUTHORIZED --> CAPTURING: capture requested
+    CAPTURING --> SUCCEEDED: capture succeeds
+    CAPTURING --> FAILED: definitive failure
+    SUCCEEDED --> PARTIALLY_REFUNDED: partial refund
+    SUCCEEDED --> REFUNDED: full refund
+    PARTIALLY_REFUNDED --> REFUNDED: remaining amount refunded
+```
+
+The database enforces amount guards:
+
+```text
+captured + capture_pending <= authorized
+refunded + refund_pending <= captured
+```
+
+These checks must run atomically with creation of the capture or refund operation. Ledger idempotency alone cannot stop two external refund calls from being sent.
+
+## 9. Webhooks and asynchronous delivery
+
+Publishing a webhook directly after a database commit is unsafe because the process can crash after the commit and before sending the request.
+
+Instead:
+
+1. Update payment state, ledger records, and an `OutboxEvent` in one local transaction.
+2. A publisher reads unpublished outbox rows and sends them to a queue.
+3. A webhook worker delivers an event to each merchant endpoint.
+4. The worker retries timeouts and non-2xx responses with backoff.
+
+Delivery is at least once, so:
+
+- Events have stable event IDs.
+- Merchants deduplicate by event ID.
+- Event payloads include the aggregate version.
+- Merchants can query the payment for the latest state.
+
+Webhook requests are signed. They do not contain raw card details or reusable credentials.
+
+## 10. Reconciliation
+
+Processor callbacks are not final settlement evidence. The reconciliation job:
+
+1. Stores the original file immutably.
+2. Parses and deduplicates its rows.
+3. Matches them to processor references, amounts, currencies, and operation IDs.
+4. Posts settlement or adjustment ledger entries.
+5. Creates an operations task for unmatched or mismatched rows.
+
+Reconciliation never rewrites payment or ledger history. If the processor changes an amount or fee, it is recorded as a new adjustment entry.
+
+## 11. Advanced topics
+
+### 11.1 Recovery points and unknown processor outcomes
+
+A distributed payment operation is a resumable workflow, not one function call. Before network I/O, persist the idempotency record, payment attempt, selected processor, request hash, and stable processor operation ID. Each completed local step can advance a recovery point:
+
+```text
+attempt_created
+risk_checked
+processor_requested
+processor_authorized
+processor_captured
+ledger_pending
+ledger_posted
+completed
+```
+
+A worker resumes after the last durable recovery point. A retry after `processor_authorized` must not authorize again. A retry after `ledger_posted` must not create a second ledger entry. A recovery point only proves local progress; it cannot prove a remote result that was never recorded.
+
+If a processor supports idempotency keys, pass the stable operation ID on every request and reject responses that do not correspond to it. If it supports lookup by operation reference, recovery queries first. If neither primitive exists, serialize attempts for the same payment method or intent, wait for webhook or settlement evidence, and require manual resolution after a threshold rather than blindly retrying.
+
+Failover from Processor A to Processor B is safe before A receives the request, after a definitive rejection, or after the original authorization has been neutralized. It is unsafe while A's outcome is unknown because both processors could charge the customer.
+
+### 11.2 Exactly-once effect across the payment and ledger databases
+
+At larger scale, the ledger can become a separate service. There is then no transaction that atomically updates the payment and ledger databases:
+
+1. Commit the processor-confirmed operation with `ledger_pending` and an outbox command.
+2. A worker submits the ledger entry using the operation's immutable business reference.
+3. The ledger atomically commits all postings and remembers that reference.
+4. Query the ledger again if the acknowledgement is lost.
+5. Record the confirmed ledger entry ID in the payment database and publish the merchant event.
+
+The ledger request is idempotent by business reference. A retry returns the existing entry only when the payload matches; reusing a reference with different postings is a conflict. This produces exactly-once economic effect from durable intent, idempotent requests, and reconciliation, not from exactly-once messaging.
+
+### 11.3 Atomic ledger rules
+
+Every ledger entry must:
+
+- Contain two or more postings.
+- Balance signed amounts to zero for each currency.
+- Use minor units and an explicit currency.
+- Reference exactly one valid business event.
+- Be immutable after commit.
+- Update affected balance snapshots in the same serializable transaction.
+
+Posting direction is interpreted by the account's normal balance type; application code should not infer balance semantics from a display label. Account models should carry the legal entity, account type, owner, currency, and any partition identifier.
+
+Typical account types include:
+
+```text
+ProcessorReceivable
+PlatformBankCash
+MerchantPending
+MerchantAvailable
+MerchantReserve
+PlatformFeeRevenue
+RefundClearing
+PayoutPayable
+DisputeReceivable
+```
+
+Foreign exchange is not hidden in rounding. A conversion uses explicit source and destination entries, a rate captured at the effective time, and a balancing FX account so both currency groups remain auditable.
+
+### 11.4 Balance snapshots and concurrency
+
+Balances are derived from postings, but summing years of history on a request is too slow. Maintain a sequence-numbered balance snapshot:
+
+```text
+AccountBalance
+- account_id
+- posted_balance_minor
+- available_balance_minor
+- last_posting_sequence
+```
+
+Postings, the account sequence, and the snapshot update atomically. A balance decision is optimistic-concurrency guarded:
+
+```sql
+UPDATE account_balance
+SET available_balance_minor = available_balance_minor - :amount
+WHERE account_id = :account
+  AND available_balance_minor >= :amount
+```
+
+The update must reserve funds before an external payout or refund. If the external operation is ambiguous, keep the reservation until the outcome is resolved. Release it only after definitive failure. Periodic jobs recompute balances from postings and compare them with snapshots; postings remain authoritative.
+
+### 11.5 Hot accounts and throughput
+
+Merchant accounts naturally distribute by merchant. Platform-wide accounts such as `ProcessorReceivable:USD` and `PlatformFeeRevenue:USD` receive every capture and can become hot rows.
+
+Do not weaken serializability around one account. Instead, partition platform accounts by:
+
+- Legal entity
+- Currency
+- Processor
+- Merchant cohort
+- Settlement date or time bucket
+
+Every journal entry can post to a particular partition. A control account asynchronously rolls the partitions up for reporting, but no partition is updated by more than the bounded traffic it is assigned. This preserves the balancing invariant and avoids serializing every platform payment on one row.
+
+### 11.6 Reserves, payouts, and disputes
+
+A reserve delays or restricts merchant availability:
+
+```text
+Capture:
+Debit  ProcessorReceivable                  $100
+Credit MerchantPending                       $97
+Credit PlatformFeeRevenue                     $3
+
+Availability with a 10% reserve:
+Debit  MerchantPending                       $97
+Credit MerchantAvailable                    $87.30
+Credit MerchantReserve                       $9.70
+```
+
+A payout reserves funds before the bank call:
+
+```text
+Debit  MerchantAvailable
+Credit PayoutPayable
+```
+
+The external payout has its own operation and processor/bank reference. When bank evidence confirms the transfer:
+
+```text
+Debit  PayoutPayable
+Credit PlatformBankCash
+```
+
+A timeout keeps the payout `PROCESSING` and the payable reservation intact. A later refund or dispute cannot spend the same available funds.
+
+For a dispute, preserve the original capture and create a new dispute operation. A processor chargeback can move value from merchant available balance or reserve into a dispute receivable or clearing account. Winning the dispute creates a reversal entry; it does not edit the original postings. If no policy-reserved funds remain, a negative balance and recovery process is explicit rather than silently hidden.
+
+### 11.7 Payment methods with delayed finality
+
+Card authorization is often fast, while bank debits and buy-now-pay-later rails may settle or return days later. The common pattern remains unchanged:
+
+- Authorize or accept the operation.
+- Record a pending receivable and any reserve.
+- Expose a rail-specific pending state.
+- Delay merchant availability according to a return window.
+- Reconcile later settlement or return files.
+- Post adjustment entries for definitive changes.
+
+Do not mark a delayed rail as succeeded merely because the initial request was accepted. Finality rules are an explicit property of the processor and payment method.
+
+### 11.8 Reconciliation controls
+
+Balanced postings can still be wrong if an expected producer never submitted them or submitted them late. Reconciliation therefore checks more than double-entry arithmetic:
+
+- **Completeness:** every expected operation has the required ledger references.
+- **Timeliness:** no expected transition remains unposted beyond its SLA.
+- **Clearing:** processor receivable and payout payable accounts clear within expected windows.
+- **External matching:** processor or bank rows match by reference, amount, currency, and date.
+- **Fee validation:** callback fees equal final settlement fees or have adjustment entries.
+- **Sequence continuity:** processor files are not missing a sequence or checksum.
+
+Unmatched rows become owned discrepancy work items with age and severity. Automatic retries are separated from manual operations actions, and nothing changes an immutable source file or historical entry.
+
+### 11.9 Webhook delivery at scale
+
+Webhook delivery is endpoint-partitioned so one unavailable merchant cannot fill a global retry queue. Use a two-stage model:
+
+1. Publish the committed domain event.
+2. Materialize one delivery task per subscribed endpoint.
+
+Each task records the endpoint ID, attempt count, next attempt time, last status, and terminal state. Sign the exact serialized body and include event ID, creation time, aggregate version, and a compact snapshot. Retryable failures use capped exponential backoff with jitter. A merchant can inspect failed deliveries, rotate secrets with an overlap window, and request replay by time range or event IDs.
+
+Out-of-order delivery is allowed. Consumers deduplicate by event ID and fetch the current payment state; global delivery ordering would unnecessarily couple independent endpoints.
+
+### 11.10 Multi-region deployment
+
+The safe default is home-region ownership for a merchant or payment:
+
+- Stateless API replicas can run globally.
+- The routing layer sends all writes for one payment to its home region.
+- Idempotency and amount guards are serializable inside that home region.
+- Another region can serve read replicas.
+
+True active-active writes for the same payment make capture limits, idempotency, and ledger ordering much harder. They require a distributed consensus boundary or a global serializable transaction database. Regional failover must prove that the old region has stopped accepting writes for the payment before the new region becomes its owner.
+
+For regulatory separation, use independent legal-entity and regional ledgers. Cross-region movements become explicit intercompany transfers and reconciliation entries rather than a single globally contended balance.
+
+### 11.11 Security and isolation
+
+- Keep raw card data with a PCI-scoped tokenization provider; the payment workflow stores only tokens.
+- Encrypt secrets and token metadata, rotate keys, and restrict access by merchant and internal role.
+- Sign, timestamp, and deduplicate processor webhooks; guard against replay attacks.
+- Redact payment method details from logs, traces, and merchant webhooks.
+- Scope idempotency records, processor references, and ledger accounts by merchant and legal entity.
+- Separate duties for refunds, ledger adjustments, reconciliation resolution, and payout approvals.
+- Emit security and audit events to an append-only control log.
+
+### 11.12 Observability and operations
+
+Core signals include:
+
+- `PROCESSING` operation age and count
+- Processor timeout, decline, and webhook-ingest rates
+- Retry count per idempotency key
+- Duplicate key conflicts and mismatched bodies
+- Outbox lag and oldest unpublished event
+- Webhook delivery success, retry, and terminal-failure rates
+- Ledger write latency and rejected imbalanced entries
+- Balance snapshot drift
+- Settlement unmatched and mismatched row age
+- Payout and receivable clearing age
+- Reconciliation completeness by processor and settlement date
+
+Dashboards and alerts should distinguish external uncertainty from internal failure. A processor timeout storm is not solved by aggressively increasing worker concurrency because that can amplify duplicate-risk and overload the provider.
+
+## 12. Scaling
+
+At larger scale, preserve the same components and add only the partitions that the measured bottleneck requires:
+
+- **API:** run multiple stateless instances behind a load balancer.
+- **Database:** shard by `merchant_id`; keep each merchant's payments, operations, and idempotency records together.
+- **Workers:** partition processor and webhook traffic so one slow dependency does not block unrelated payments.
+- **History:** archive old postings while serving current balances from snapshots.
+- **Hot accounts:** split a global account by processor, currency, or legal entity if it becomes a bottleneck.
+- **Reporting:** consume committed outbox events into a separate analytical store instead of scanning payment primaries.
+
+Only split the ledger into a separate service when volume or ownership requires it. Cross-service retries must still use the same unique business reference.
+
+At 10 times the initial traffic, or roughly 1 billion attempts/day, the peak reaches about 115,700 requests/second. Payment admission, idempotency, outbox streams, webhook queues, and reconciliation workers then need explicit partitioning. Synchronous authorization capacity must be isolated from slower reporting, webhook backlogs, and settlement-file processing with bounded queues.
+
+## 13. Design review
+
+The central invariant is that a timeout is unknown, not failed. Durable idempotency records, stable external operation IDs, recovery points, and guarded state transitions prevent duplicate financial effects. The payment workflow describes the merchant-visible lifecycle; the ledger records immutable economic effects using balanced postings and derived account snapshots. Transactional outbox delivery makes notifications recoverable, while settlement and bank-statement reconciliation independently verify external clearing, fees, and cash movement.
+
+At higher scale, the same model remains valid. Workflow and ledger storage can be split, but then their retry boundary must be made explicit. Hot accounts, global traffic, delayed payment finality, reserves, disputes, and payouts are handled with additional account partitions and operation types rather than weakening the core accounting invariants.
+
+## Sources
+
+| Source | Why it matters |
+|---|---|
+| [Stripe: Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency) | Ambiguous network failures and replaying idempotent requests |
+| [Airbnb: Avoiding double payments in a distributed payments system](https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb) | Durable operation identity and retry-safe payment workflows |
+| [Stripe: Ledger](https://stripe.com/blog/ledger-stripe-system-for-tracking-and-validating-money-movement) | Modeling and validating money movement |
+| [Square: Books, an immutable double-entry accounting database service](https://developer.squareup.com/blog/books-an-immutable-double-entry-accounting-database-service/) | Append-only accounting records and auditability |
+| [Modern Treasury: How We Built Ledgers for High Throughput](https://www.moderntreasury.com/journal/behind-the-scenes-how-we-built-ledgers-for-high-throughput) | Hot-account partitioning and balance performance |
+| [Uber: Building High Throughput Payment Account Processing](https://www.uber.com/us/en/blog/high-throughput-processing/) | Strict consistency and burst handling for financial accounts |
+| [Stripe: Idempotent requests](https://docs.stripe.com/api/idempotent_requests) | Parameter matching and idempotency retention |
