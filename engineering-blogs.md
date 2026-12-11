@@ -306,6 +306,34 @@ Official engineering blogs, papers, technical documentation, and standards, cura
 | LinkedIn | [Open Sourcing Venice](https://www.linkedin.com/blog/engineering/open-source/open-sourcing-venice-linkedin-s-derived-data-platform) | Read-heavy derived-data KV store without linearizable writes (Section 7.5). |
 | IETF | [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html#name-if-match) | `If-Match` and `If-None-Match` precondition semantics used by the API. |
 
+### [LLM Inference System](./llm-inference-system-design.md)
+
+| Source | Article | Why it matters |
+|---|---|---|
+| DeepSeek | [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437) | Defines the `671B`/`37B` MoE architecture, Multi-head Latent Attention (`MLA`), group-limited top-8 routing, native FP8 format, Multi-Token Prediction (`MTP`), and disaggregated deployment. |
+| DeepSeek | [Day 6: DeepSeek-V3/R1 Inference System Overview](https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md) | Production blueprint: `EP32` prefill vs. `EP144` decode, 5-stage decode `TBO` overlap, 3-tier load balancing, and live 24h H800 telemetry (`56.3%` KV cache hit rate, `73.7K` prefill and `14.8K` decode tok/s/node). |
+| DeepSeek | [DeepEP: Efficient Expert-Parallel Communication Library](https://github.com/deepseek-ai/DeepEP) | Low-latency FP8 `dispatch` and BF16 `combine` kernels over NVLink and RDMA (`IBGDA`) with bounded `SM` usage for compute-communication overlap. |
+| DeepSeek | [FlashMLA: Efficient MLA Decoding Kernel](https://github.com/deepseek-ai/FlashMLA) | Hopper-optimized paged `MLA` decoding kernels (`64`-token block size) reaching up to `660 TFLOP/s` on H800 SXM5 via absorbed latent KV reuse. |
+| DeepSeek | [EPLB: Expert Parallelism Load Balancer](https://github.com/deepseek-ai/EPLB) | Hierarchical (`EP32`) and global (`EP144`) hot-expert replication and bin-packing algorithms that eliminate MoE barrier stragglers. |
+| USENIX OSDI '22 | [Orca: A Distributed Serving System for Transformer-Based Generative Models](https://www.usenix.org/conference/osdi22/presentation/yu) | Introduces iteration-level continuous batching and selective batching, removing early-EOS and arrival-wait bubbles. |
+| Anyscale | [How continuous batching enables 23x throughput in LLM inference while reducing p50 latency](https://www.anyscale.com/blog/continuous-batching-llm-inference) | Quantifies the `8×` continuous-batching and `23×` combined continuous-batching + paged-memory throughput gains over static batching. |
+| vLLM / SOSP '23 | [vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention](https://vllm.ai/blog/2023-06-20-vllm) | Eliminates the `60%–80%` HBM waste of contiguous KV pre-allocation using fixed-size non-contiguous blocks (`< 4%` waste) and copy-on-write sharing. |
+| LMSYS / SGLang | [Fast and Expressive LLM Inference with RadixAttention and SGLang](https://www.lmsys.org/blog/2024-01-17-sglang/) | Retains paged KV blocks in an LRU radix tree for automatic multi-turn, RAG, and few-shot prefix reuse with cache-aware routing. |
+| USENIX OSDI '24 | [Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) | Introduces chunked prefill and stall-free scheduling so giant prompts do not head-of-line block short prompts. |
+| USENIX OSDI '24 | [DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin) | Formalizes dual-SLO goodput (TTFT + TPOT) and proves why phase-specific parallelism outperforms colocated serving. |
+| USENIX FAST '25 | [Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving](https://www.usenix.org/conference/fast25/presentation/qin) | Pools host CPU DRAM, local SSDs, and multi-NIC RDMA for disaggregated KV caching plus TTFT-predictive early overload rejection. |
+| Tri Dao et al. | [FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision](https://tridao.me/blog/2024/flash3/) | Hopper `WGMMA`/`TMA` warp-specialized ping-pong scheduling and FP8 attention (`75%` FP16 utilization, `~1.2 PFLOP/s` FP8). |
+| NVIDIA | [NVIDIA H100 Tensor Core GPU Architecture Whitepaper](https://resources.nvidia.com/en-us-hopper-architecture/nvidia-h100-tensor-c) | Primary H100 specs (`80 GB` HBM3, `3.35 TB/s`, `989 TFLOP/s` dense BF16, `1,979 TFLOP/s` dense FP8, `900 GB/s` NVLink) grounding the roofline math. |
+| NVIDIA | [Mastering LLM Techniques: Inference Optimization](https://developer.nvidia.com/blog/mastering-llm-techniques-inference-optimization/) | Covers TensorRT-LLM in-flight batching, Tensor vs. Pipeline Parallelism, KV caching, quantization, and speculative decoding. |
+| Databricks | [LLM Inference Performance Engineering: Best Practices](https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices) | Empirical MBU/MFU measurements of batch-size latency/throughput curves, Tensor Parallelism, and quantization on A100/H100 GPUs. |
+| Thinking Machines Lab | [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) | Shows `temperature: 0` non-determinism arises from batch-size-dependent `Split-K`/`Split-KV` reductions and designs batch-invariant kernels. |
+| MLC / XGrammar | [XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models](https://arxiv.org/abs/2411.15100) | Precomputes `>99%` context-independent vocabulary bitmasks so JSON Schema constrained decoding adds microsecond CPU overhead. |
+| Anthropic | [Prompt Caching Documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) | Production prompt-caching semantics: prefix ordering, 5-minute refreshable vs. 1-hour extended TTLs, and cache write/read economics. |
+| OpenAI | [Streaming API Responses](https://developers.openai.com/api/docs/guides/streaming-responses) and [Batch API](https://developers.openai.com/api/docs/guides/batch) | Production SSE delta streaming semantics and the 24-hour asynchronous Batch API contract (`50%` discount). |
+| ICML '23 | [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192) | Lossless rejection sampling for parallel draft verification when decode is memory-bandwidth-bound. |
+| S-LoRA | [S-LoRA: Serving Thousands of Concurrent LoRA Adapters](https://arxiv.org/abs/2311.03285) | Unified HBM paging for KV cache and LoRA adapter weights with custom heterogeneous batching kernels. |
+| Meta | [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783) | Reference `70B` dense GQA-8 model (`328 KB/token` KV cache) contrasted with MoE + MLA in Section 7.1. |
+
 ## Location and large-scale ingestion
 
 ### [Uber / Nearby Drivers](./nearby-drivers-system-design.md)

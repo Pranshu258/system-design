@@ -41,6 +41,7 @@ Detailed, production-scale system design walkthroughs. Each design is built up a
 - [Pub-Sub / Message Queue](./pub-sub-message-queue-system-design.md)
 - [Distributed Cache](./distributed-cache-system-design.md)
 - [Distributed Key-Value Store](./distributed-key-value-store-system-design.md)
+- [LLM Inference System](./llm-inference-system-design.md)
 
 ## Location and large-scale ingestion
 
